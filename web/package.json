@@ -1,0 +1,21 @@
+{
+  "name": "salescoach-studio",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite"
+  },
+  "dependencies": {
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "prettier": "^3.10.3",
+    "typescript": "~5.8.3",
+    "vite": "^6.3.5"
+  }
+}

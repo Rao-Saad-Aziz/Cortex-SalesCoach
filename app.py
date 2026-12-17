@@ -1,0 +1,372 @@
+import json
+import os
+import sqlite3
+from pathlib import Path
+from tempfile import mkstemp
+from typing import Literal
+from uuid import uuid4
+
+from fastapi import FastAPI, Form, File, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.middleware.sessions import SessionMiddleware
+
+from analysis_engine import metrics, overall, RUBRIC, SCALE, Recoverable
+from media import decode, inspect_audio
+from store import create_user, db, migrate, storage, valid, ROOT
+
+app = FastAPI(title="Cortex SalesCoach")
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=migrate(),
+    same_site="strict",
+    https_only=os.getenv("COOKIE_SECURE", "false").lower() == "true",
+    max_age=28800,
+)
+
+
+@app.middleware("http")
+async def boundary(request, call_next):
+    if (
+        request.method not in ("GET", "HEAD", "OPTIONS")
+        and request.headers.get("X-SalesCoach") != "1"
+    ):
+        return JSONResponse({"detail": "Use the same-origin SalesCoach client."}, 403)
+    response = await call_next(request)
+    if request.url.path.startswith("/api/"):
+        response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+def actor(r):
+    with db() as c:
+        row = c.execute(
+            "SELECT name,team,role FROM users WHERE name=?", (r.session.get("name"),)
+        ).fetchone()
+    if not row:
+        raise HTTPException(401, "Sign in to your workspace.")
+    return dict(row)
+
+
+def scope(u):
+    if u["role"] == "manager":
+        return "owner IN (SELECT name FROM users WHERE team=?)", u["team"]
+    return "owner=?", u["name"]
+
+
+def owned(c, cid, u):
+    where, arg = scope(u)
+    row = c.execute(
+        "SELECT * FROM calls_v2 WHERE id=? AND " + where, (cid, arg)
+    ).fetchone()
+    if not row:
+        raise HTTPException(404, "Call unavailable.")
+    return dict(row)
+
+
+def detail(row):
+    row = dict(row)
+    for k in ("turns", "report"):
+        if isinstance(row[k], str):
+            row[k] = json.loads(row[k])
+    return {**row, "metrics": metrics(row["turns"]), "score": overall(row["report"])}
+
+
+def sample():
+    return json.loads((ROOT / "assets/demo.json").read_text())
+
+
+@app.get("/api/config")
+def config(r: Request):
+    user = actor(r) if r.session.get("name") else None
+    reps = []
+    if user:
+        with db() as c:
+            reps = (
+                [
+                    x[0]
+                    for x in c.execute(
+                        "SELECT name FROM users WHERE team=? AND role='rep' ORDER BY name",
+                        (user["team"],),
+                    )
+                ]
+                if user["role"] == "manager"
+                else [user["name"]]
+            )
+    return dict(
+        user=user,
+        reps=reps,
+        provider=os.getenv("LLM_PROVIDER", "groq"),
+        max_mb=int(os.getenv("MAX_MB", "60")),
+        max_minutes=int(os.getenv("MAX_MINUTES", "30")),
+        rubric=RUBRIC,
+        scale=SCALE,
+    )
+
+
+class Login(BaseModel):
+    name: str = Field(max_length=120)
+    password: str = Field(max_length=512)
+
+
+class Registration(BaseModel, extra="forbid"):
+    name: str = Field(min_length=1, max_length=120)
+    password: str = Field(min_length=10, max_length=512)
+
+
+@app.post("/api/register", status_code=201)
+def register(r: Request, data: Registration):
+    name = data.name.strip()
+    if not name or name.casefold() == "admin":
+        raise HTTPException(409, "Choose a different username.")
+    user = actor(r) if r.session.get("name") else None
+    if user and user["role"] != "manager":
+        raise HTTPException(403, "Sign out before registering a new account.")
+    if user:
+        team = user["team"]
+    else:
+        with db() as c:
+            admin = c.execute(
+                "SELECT team FROM users WHERE name='admin' AND role='manager'"
+            ).fetchone()
+        if not admin:
+            raise HTTPException(
+                409,
+                "The admin username is already assigned to a rep. Contact your manager.",
+            )
+        team = admin["team"]
+    try:
+        create_user(name, team, "rep", data.password)
+    except sqlite3.IntegrityError:
+        raise HTTPException(
+            409, "This username is taken. Choose another or sign in."
+        ) from None
+    if not user:
+        r.session.clear()
+        r.session["name"] = name
+    return {"name": name}
+
+
+@app.post("/api/login")
+def login(r: Request, data: Login):
+    with db() as c:
+        row = c.execute(
+            "SELECT password FROM users WHERE name=?", (data.name,)
+        ).fetchone()
+    if not row or not valid(data.password, row[0]):
+        raise HTTPException(401, "Check your username and password.")
+    r.session.clear()
+    r.session["name"] = data.name
+    return {"ok": True}
+
+
+@app.post("/api/logout")
+def logout(r: Request):
+    r.session.clear()
+    return {"ok": True}
+
+
+@app.get("/api/calls")
+def library(r: Request):
+    rows = []
+    if r.session.get("name"):
+        where, arg = scope(actor(r))
+        with db() as c:
+            for row in c.execute(
+                "SELECT id,title,owner,status,created,duration,report FROM calls_v2 WHERE "
+                + where
+                + " ORDER BY created DESC",
+                (arg,),
+            ):
+                d = dict(row)
+                report = d.pop("report")
+                d["score"] = overall(json.loads(report)) if report else None
+                rows.append(d)
+    d = sample()
+    return rows + [
+        {
+            k: d[k]
+            for k in ("id", "title", "owner", "duration", "created", "demo", "status")
+        }
+        | {"score": overall(d["report"])}
+    ]
+
+
+@app.get("/api/calls/{cid}")
+def get_call(cid: str, r: Request):
+    if cid == "demo":
+        return detail(sample())
+    with db() as c:
+        return detail(owned(c, cid, actor(r)))
+
+
+@app.get("/api/calls/{cid}/audio")
+def audio(cid: str, r: Request):
+    if cid == "demo":
+        return FileResponse(ROOT / "assets/demo.wav", media_type="audio/wav")
+    with db() as c:
+        owned(c, cid, actor(r))
+    path = storage() / (cid + ".wav")
+    if not path.exists():
+        raise HTTPException(404, "Original audio is unavailable.")
+    return FileResponse(path, media_type="audio/wav")
+
+
+@app.post("/api/calls", status_code=202)
+def upload(
+    r: Request,
+    title: str = Form(min_length=1, max_length=160),
+    rep: str = Form(),
+    mapping: Literal["left", "right", "mixed"] = Form(),
+    recording: UploadFile = File(),
+):
+    u = actor(r)
+    if rep not in config(r)["reps"]:
+        raise HTTPException(403, "Choose a rep in your workspace.")
+    cid = uuid4().hex
+    path = storage() / (cid + ".wav")
+    tmp_name = None
+    try:
+        # Close the temp file before FFmpeg reads it: Windows denies shared
+        # access to a file still held open by NamedTemporaryFile.
+        fd, tmp_name = mkstemp(dir=storage())
+        with os.fdopen(fd, "wb") as tmp:
+            maximum = int(os.getenv("MAX_MB", "60")) * 1_000_000
+            while chunk := recording.file.read(1024 * 1024):
+                if tmp.tell() + len(chunk) > maximum:
+                    raise HTTPException(413, "Recording exceeds the upload limit.")
+                tmp.write(chunk)
+        _, channels = inspect_audio(tmp_name)
+        if mapping != "mixed" and channels != 2:
+            raise HTTPException(422, "Choose mixed audio for a mono recording.")
+        duration, _ = decode(tmp_name, path)
+        with db() as c:
+            c.execute(
+                "INSERT INTO calls_v2(id,title,owner,duration,mapping,status) VALUES(?,?,?,?,?,'Queued')",
+                (cid, title.strip() or "Untitled call", rep, duration, mapping),
+            )
+            c.execute("INSERT INTO jobs VALUES(?,'queued')", (cid,))
+    except Exception as exc:
+        path.unlink(missing_ok=True)
+        if isinstance(exc, Recoverable):
+            raise HTTPException(422, str(exc)) from exc
+        raise
+    finally:
+        if tmp_name:
+            Path(tmp_name).unlink(missing_ok=True)
+    return {"id": cid}
+
+
+@app.post("/api/calls/{cid}/retry")
+def retry(cid: str, r: Request):
+    u = actor(r)
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = owned(c, cid, u)
+        if row["status"] == "Needs attention":
+            c.execute("INSERT OR IGNORE INTO jobs VALUES(?,'queued')", (cid,))
+            c.execute(
+                "UPDATE calls_v2 SET status='Queued',error=NULL WHERE id=?", (cid,)
+            )
+    return {"id": cid}
+
+
+class Edit(BaseModel):
+    revision: int
+    role: Literal["rep", "customer", "unknown"]
+    split_time: float | None = None
+    second_role: Literal["rep", "customer", "unknown"] = "unknown"
+    first_words: int | None = None
+
+
+@app.post("/api/calls/{cid}/turns/{tid}")
+def edit(cid: str, tid: str, r: Request, data: Edit):
+    u = actor(r)
+    with db() as c:
+        c.execute("BEGIN IMMEDIATE")
+        row = owned(c, cid, u)
+        if (
+            row["revision"] != data.revision
+            or c.execute(
+                "SELECT 1 FROM jobs WHERE call_id=? AND state='working'", (cid,)
+            ).fetchone()
+        ):
+            raise HTTPException(
+                409, "The call changed or is being processed. Refresh and try again."
+            )
+        turns = json.loads(row["turns"])
+        turn = next((t for t in turns if t["id"] == tid), None)
+        if not turn:
+            raise HTTPException(404, "Turn unavailable.")
+        turn["role"] = data.role
+        if data.split_time is not None:
+            words = turn["text"].split()
+            if (
+                not turn["start"] < data.split_time < turn["end"]
+                or not data.first_words
+                or not 0 < data.first_words < len(words)
+            ):
+                raise HTTPException(
+                    422, "Split inside the turn and leave words on both sides."
+                )
+            turns.append(
+                {
+                    **turn,
+                    "id": uuid4().hex,
+                    "start": data.split_time,
+                    "text": " ".join(words[data.first_words :]),
+                    "role": data.second_role,
+                }
+            )
+            turn.update(end=data.split_time, text=" ".join(words[: data.first_words]))
+            turns.sort(key=lambda t: t["start"])
+        c.execute(
+            "UPDATE calls_v2 SET turns=?,revision=revision+1,report=NULL,error=NULL,status='Queued' WHERE id=?",
+            (json.dumps(turns), cid),
+        )
+        c.execute("INSERT OR IGNORE INTO jobs VALUES(?,'queued')", (cid,))
+    return {"id": cid}
+
+
+@app.get("/api/team")
+def team(r: Request, start: str = "", end: str = ""):
+    u = actor(r)
+    if u["role"] != "manager":
+        raise HTTPException(403, "Manager access required.")
+    with db() as c:
+        reps = [
+            x[0]
+            for x in c.execute(
+                "SELECT name FROM users WHERE team=? AND role='rep'", (u["team"],)
+            )
+        ]
+        output = []
+        for rep in reps:
+            rows = c.execute(
+                "SELECT report FROM calls_v2 WHERE owner=? AND substr(created,1,10) BETWEEN ? AND ?",
+                (rep, start or "0000", end or "9999"),
+            ).fetchall()
+            reports = [json.loads(x[0]) for x in rows if x[0]]
+            scores = [s for a in reports if (s := overall(a)) is not None]
+
+            def mean(values):
+                return round(sum(values) / len(values), 1) if values else None
+
+            output.append(
+                dict(
+                    rep=rep,
+                    calls=len(rows),
+                    eligible=len(scores),
+                    score=mean(scores),
+                    rubric={
+                        k: mean([a[k]["points"] for a in reports if a.get(k)])
+                        for k in RUBRIC
+                    },
+                )
+            )
+        return output
+
+
+if (ROOT / "web/dist").is_dir():
+    app.mount("/", StaticFiles(directory=ROOT / "web/dist", html=True), name="studio")
