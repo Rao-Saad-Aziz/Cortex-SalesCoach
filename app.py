@@ -7,12 +7,13 @@ from typing import Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, Form, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
 from analysis_engine import metrics, overall, RUBRIC, SCALE, Recoverable
+from home import render as home_page
 from media import decode, inspect_audio
 from store import create_user, db, migrate, storage, valid, ROOT
 
@@ -366,6 +367,11 @@ def team(r: Request, start: str = "", end: str = ""):
                 )
             )
         return output
+
+
+@app.get("/home", response_class=HTMLResponse, include_in_schema=False)
+def guide():
+    return home_page()
 
 
 if (ROOT / "web/dist").is_dir():

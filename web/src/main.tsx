@@ -472,7 +472,7 @@ function App() {
   return (
     <>
       <header>
-        <a className="brand" href="#call/demo">
+        <a className="brand" href="/home" aria-label="Cortex SalesCoach home and guide">
           <span className="mark" aria-hidden="true">
             ≋
           </span>{" "}

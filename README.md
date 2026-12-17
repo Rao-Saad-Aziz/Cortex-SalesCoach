@@ -14,7 +14,9 @@ cp .env.example .env
 python run.py
 ```
 
-Open http://127.0.0.1:8000. On Windows use `.venv\Scripts\Activate.ps1` and `Copy-Item .env.example .env`. For a source checkout without compiled assets, run `npm ci` and `npm run build` in `web/` first. After setup, `python run.py` starts both services. The public sample is read-only. 
+Open http://127.0.0.1:8000. On Windows use `.venv\Scripts\Activate.ps1` and `Copy-Item .env.example .env`. For a source checkout without compiled assets, run `npm ci` and `npm run build` in `web/` first. After setup, `python run.py` starts both services. The public sample is read-only.
+
+Click the **Cortex SalesCoach** wordmark in the header to open the home page at http://127.0.0.1:8000/home. It explains what the software does and walks through signing in, using the sample call, uploading, correcting speakers, reading the scorecard, and team review. All of its text and styling live in `home.py`; edit that file and restart the API to change the page. 
 
 ## Accounts
 
@@ -70,6 +72,7 @@ Run `python -m pip install pytest numpy` and `python -m pytest -q` at the projec
 | File | Responsibility |
 | --- | --- |
 | app.py, store.py | Session and team permissions, call routes, audio delivery, SQLite |
+| home.py | Editable home/guide page served at `/home` from the header wordmark |
 | worker.py, media.py | Persistent jobs, FFmpeg, channel mapping, local Hugging Face transcription |
 | analysis_engine.py | Provider adapters, evidence validation, score and speaking-time calculations |
 | web/src | React views, audio controls, transcript editing, typography and layout |
