@@ -8,4 +8,4 @@ itsdangerous>=2.2,<3
 pydantic>=2.9,<3
 filelock>=3.16,<5
 psycopg[binary]>=3.1,<4
-supabase>=2,<3
+av>=14,<17

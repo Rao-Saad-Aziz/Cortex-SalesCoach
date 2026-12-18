@@ -197,7 +197,7 @@ function Upload({ cfg }: { cfg: Config }) {
           </select>
         </label>
         <p>
-          Whisper transcribes locally. The transcript is sent to {cfg.provider}{" "}
+          {" "}{cfg.hosted ? "Groq Whisper receives the audio for transcription." : "Whisper transcribes locally."} The transcript is sent to {cfg.provider}{" "}
           for coaching.
         </p>
         <button className="primary" disabled={busy || !cfg.reps.length}>

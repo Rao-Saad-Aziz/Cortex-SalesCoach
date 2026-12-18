@@ -56,6 +56,7 @@ export type Call = Row & {
 export type Config = {
   user: { name: string; team: string; role: string } | null;
   reps: string[];
+  hosted: boolean;
   provider: string;
   max_mb: number;
   max_minutes: number;

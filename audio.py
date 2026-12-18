@@ -54,6 +54,13 @@ def save(cid: str, data: bytes) -> None:
 
 
 def read(cid: str) -> bytes:
+    if backend()=="postgres":
+        from store import db
+        with db() as c:
+            row=c.execute("SELECT data FROM recordings WHERE id=?",(cid,)).fetchone()
+        if not row:
+            raise FileNotFoundError()
+        return bytes(row[0])
     if backend() == "supabase":
         return _client().storage.from_(bucket()).download(cid + ".wav")
     return (storage() / (cid + ".wav")).read_bytes()
@@ -83,3 +90,5 @@ def signed_url(cid: str, expires: int = 3600) -> str:
         return result.signed_url
     # Local dev: the API serves it with an authorized range request.
     return "/api/calls/" + cid + "/audio"
+
+##Audio storage is now handled by the store module, which can be configured to use either local filesystem or Supabase storage. The backend can be set using the AUDIO_BACKEND environment variable. The save and read functions handle storing and retrieving audio files, while local_path provides a temporary path for processing audio files. The signed_url function generates a URL for accessing audio files in a secure manner.

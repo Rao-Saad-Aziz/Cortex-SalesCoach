@@ -1,21 +1,24 @@
 {
-  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
   "buildCommand": "cd web && npm ci && npm run build",
   "outputDirectory": "web/dist",
   "functions": {
     "api/index.py": {
-      "maxDuration": 60,
-      "memory": 1024
+      "maxDuration": 300,
+      "includeFiles": "assets/**"
     }
   },
   "rewrites": [
-    { "source": "/api/(.*)", "destination": "/api/index.py" },
-    { "source": "/(.*)", "destination": "/api/index.py" }
-  ],
-  "crons": [
     {
-      "path": "/api/jobs/run",
-      "schedule": "* * * * *"
+      "source": "/api/(.*)",
+      "destination": "/api/index"
+    },
+    {
+      "source": "/home",
+      "destination": "/api/index"
     }
+  ],
+  "regions": [
+    "dub1"
   ]
 }

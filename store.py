@@ -81,7 +81,12 @@ class _PgCursor:
         sql = sql.replace("?", "%s")
         # A literal question mark can appear via json strings; none of the
         # application queries use '?' inside a literal, so this is safe.
-        return self._raw.execute(sql, params)
+        self._raw.execute(sql, params)
+        return self
+
+    def __iter__(self):
+        for row in self._raw:
+            yield _PgRow(self._raw, row)
 
     def executemany(self, sql, seq):
         return self._raw.executemany(sql.replace("?", "%s"), seq)
@@ -107,6 +112,8 @@ class _PgConnection:
         return _PgCursor(self._raw.cursor())
 
     def execute(self, sql, params=()):
+        if self._raw.info.transaction_status == 0:
+            self._raw.execute("SET LOCAL search_path TO salescoach")
         return self.cursor().execute(sql, params)
 
     def commit(self):
@@ -172,9 +179,7 @@ def db():
     if kind == "sqlite":
         path = Path(url[10:]).resolve()
         path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(
-            path, timeout=30, factory=_SqliteConnection
-        )
+        conn = sqlite3.connect(path, timeout=30, factory=_SqliteConnection)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         try:
@@ -185,7 +190,7 @@ def db():
     else:
         import psycopg
 
-        raw = psycopg.connect(url)
+        raw = psycopg.connect(url, prepare_threshold=None, connect_timeout=7)
         conn = _PgConnection(raw)
         try:
             with conn:
@@ -234,6 +239,11 @@ def _migrate_sqlite(c):
 
 
 def _migrate_postgres(c):
+    c.execute("SELECT pg_advisory_xact_lock(790021344)")
+    c.execute("CREATE SCHEMA IF NOT EXISTS salescoach")
+    c.execute(
+        "CREATE TABLE IF NOT EXISTS recordings(id TEXT PRIMARY KEY, data BYTEA NOT NULL)"
+    )
     c.execute("CREATE TABLE IF NOT EXISTS schema_meta(version INTEGER PRIMARY KEY)")
     for statement in SCHEMA_SQL.strip().split(";"):
         if statement.strip():
@@ -260,7 +270,16 @@ def migrate():
             c.execute(
                 "INSERT INTO users(name,team,role,password) "
                 "VALUES ('admin','cortex','manager',?)",
-                (password_hash(os.getenv("ADMIN_PASSWORD") or "admin123"),),
+                (
+                    password_hash(
+                        os.getenv("ADMIN_PASSWORD")
+                        or (
+                            secrets.token_urlsafe(32)
+                            if os.getenv("VERCEL")
+                            else "admin123"
+                        )
+                    ),
+                ),
             )
         return (
             os.getenv("SESSION_SECRET")

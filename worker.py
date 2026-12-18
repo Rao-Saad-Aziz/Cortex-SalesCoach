@@ -39,13 +39,14 @@ def stage(cid, status):
         c.execute("UPDATE calls_v2 SET status=? WHERE id=?", (status, cid))
 
 
-def _claim(c):
+def _claim(c, cid=None):
     """Atomically claim one queued job, returning its call row or None."""
     if database_kind() == "postgres":
-        c.execute("BEGIN")
+        # psycopg starts a transaction automatically.
         row = c.execute(
             "SELECT c.* FROM calls_v2 c JOIN jobs j ON j.call_id=c.id "
-            "WHERE j.state='queued' ORDER BY c.created LIMIT 1 FOR UPDATE OF j SKIP LOCKED"
+            "WHERE j.state='queued' AND (?::text IS NULL OR c.id=?) ORDER BY c.created LIMIT 1 FOR UPDATE OF j SKIP LOCKED",
+            (cid, cid),
         ).fetchone()
         if row:
             c.execute("UPDATE jobs SET state='working' WHERE call_id=?", (row["id"],))
@@ -67,18 +68,20 @@ def _audio_path(cid):
     from audio import backend, read as read_audio
     from pathlib import Path
 
-    if backend() == "supabase":
+    if backend() in ("postgres", "supabase"):
         scratch = Path(AUDIO_SCRATCH or os.getenv("AUDIO_SCRATCH", "/tmp"))
         scratch.mkdir(parents=True, exist_ok=True)
         target = scratch / (cid + ".wav")
         target.write_bytes(read_audio(cid))
         return str(target)
-    return str(Path(os.getenv("AUDIO_STORAGE_DIR", "data/audio")).resolve() / (cid + ".wav"))
+    return str(
+        Path(os.getenv("AUDIO_STORAGE_DIR", "data/audio")).resolve() / (cid + ".wav")
+    )
 
 
-def process_one():
+def process_one(cid=None):
     with db() as c:
-        row = _claim(c)
+        row = _claim(c, cid)
     if not row:
         return False
     cid = row["id"]
@@ -90,7 +93,12 @@ def process_one():
             path = _audio_path(cid)
             if AUDIO_SCRATCH and str(path).startswith(AUDIO_SCRATCH):
                 scratch = path
-            turns = transcribe(path, row["mapping"])
+            if os.getenv("VERCEL"):
+                from hosted import transcribe_groq
+
+                turns = transcribe_groq(path, row["mapping"])
+            else:
+                turns = transcribe(path, row["mapping"])
             with db() as c:
                 c.execute(
                     "UPDATE calls_v2 SET turns=? WHERE id=?", (json.dumps(turns), cid)
@@ -133,10 +141,14 @@ def watch_launcher(stop):
 
 @contextmanager
 def local_lock():
-    lock = FileLock(str(
-        __import__("pathlib").Path(os.getenv("AUDIO_STORAGE_DIR", "data/audio")).resolve()
-        / ".worker.lock"
-    ))
+    lock = FileLock(
+        str(
+            __import__("pathlib")
+            .Path(os.getenv("AUDIO_STORAGE_DIR", "data/audio"))
+            .resolve()
+            / ".worker.lock"
+        )
+    )
     try:
         lock.acquire(timeout=1)
     except Timeout:
@@ -166,9 +178,7 @@ def main():
                     reported = True
                 continue
             with db() as c:
-                c.execute(
-                    "UPDATE jobs SET state='queued' WHERE state='working'"
-                )
+                c.execute("UPDATE jobs SET state='queued' WHERE state='working'")
             while not stop.is_set():
                 if not process_one():
                     stop.wait(0.8)

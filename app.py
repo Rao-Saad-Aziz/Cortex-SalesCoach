@@ -1,4 +1,5 @@
 import json
+import hmac
 import os
 from pathlib import Path
 from tempfile import mkstemp
@@ -26,7 +27,7 @@ from store import create_user, database_kind, db, migrate, valid, ROOT
 app = FastAPI(title="Cortex SalesCoach")
 app.add_middleware(
     SessionMiddleware,
-    secret_key=migrate(),
+    secret_key=os.environ["SESSION_SECRET"] if os.getenv("VERCEL") else migrate(),
     same_site="strict",
     https_only=os.getenv("COOKIE_SECURE", "false").lower() == "true",
     max_age=28800,
@@ -44,6 +45,47 @@ async def boundary(request, call_next):
     if request.url.path.startswith("/api/"):
         response.headers["Cache-Control"] = "private, no-store"
     return response
+
+
+from functools import lru_cache
+from fastapi import BackgroundTasks
+from starlette.concurrency import run_in_threadpool
+
+
+@lru_cache
+def initialize_database():
+    migrate()
+
+
+@app.middleware("http")
+async def initialize(request, call_next):
+    path = request.url.path
+    public = (
+        path in ("/api/config", "/api/calls")
+        and request.method == "GET"
+        and not request.cookies.get("session")
+    )
+    if (
+        os.getenv("VERCEL")
+        and path.startswith("/api/")
+        and not public
+        and path not in ("/api/calls/demo", "/api/calls/demo/audio")
+    ):
+        try:
+            await run_in_threadpool(initialize_database)
+        except Exception as exc:
+            print(
+                "Database initialization failed",
+                type(exc).__name__,
+                getattr(exc, "sqlstate", None),
+            )
+            return JSONResponse(
+                {
+                    "detail": "SalesCoach could not connect to Supabase. Check database configuration."
+                },
+                503,
+            )
+    return await call_next(request)
 
 
 def actor(r):
@@ -98,7 +140,8 @@ def enqueue(c, cid):
 
 def begin_write(c):
     """Take a write lock ('BEGIN IMMEDIATE' on SQLite, plain BEGIN on PG)."""
-    c.execute("BEGIN IMMEDIATE" if database_kind() == "sqlite" else "BEGIN")
+    if database_kind() == "sqlite":
+        c.execute("BEGIN IMMEDIATE")
 
 
 @app.get("/api/config")
@@ -121,6 +164,7 @@ def config(r: Request):
     return dict(
         user=user,
         reps=reps,
+        hosted=bool(os.getenv("VERCEL")),
         provider=os.getenv("LLM_PROVIDER", "groq"),
         max_mb=int(os.getenv("MAX_MB", "60")),
         max_minutes=int(os.getenv("MAX_MINUTES", "30")),
@@ -188,7 +232,19 @@ def login(r: Request, data: Login):
         row = c.execute(
             "SELECT password FROM users WHERE name=?", (data.name,)
         ).fetchone()
-    if not row or not valid(data.password, row[0]):
+    if os.getenv("VERCEL") and data.name == "admin":
+        configured = os.getenv("ADMIN_PASSWORD")
+        if not configured:
+            raise HTTPException(
+                503,
+                "Set ADMIN_PASSWORD in Vercel Production and redeploy to enable admin login.",
+            )
+        authenticated = row and hmac.compare_digest(
+            data.password.encode(), configured.encode()
+        )
+    else:
+        authenticated = row and valid(data.password, row[0])
+    if not authenticated:
         raise HTTPException(401, "Check your username and password.")
     r.session.clear()
     r.session["name"] = data.name
@@ -251,11 +307,31 @@ def audio(cid: str, r: Request):
         data = read_audio(cid)
     except (FileNotFoundError, OSError):
         raise HTTPException(404, "Original audio is unavailable.") from None
+    if audio_backend() == "postgres":
+        import re
+
+        match = re.fullmatch(r"bytes=(\d+)-(\d*)", r.headers.get("range", ""))
+        start, end = 0, len(data) - 1
+        if match:
+            start = int(match[1])
+            end = min(end, int(match[2] or end))
+        if end < start:
+            return Response(
+                status_code=416, headers={"Content-Range": f"bytes */{len(data)}"}
+            )
+        headers = {"Accept-Ranges": "bytes"}
+        if match or len(data) > 4000000:
+            end = min(end, start + 3999999)
+            headers["Content-Range"] = f"bytes {start}-{end}/{len(data)}"
+            return Response(
+                data[start : end + 1], 206, headers=headers, media_type="audio/wav"
+            )
     return Response(content=data, media_type="audio/wav")
 
 
 @app.post("/api/calls", status_code=202)
 def upload(
+    tasks: BackgroundTasks,
     r: Request,
     title: str = Form(min_length=1, max_length=160),
     rep: str = Form(),
@@ -282,18 +358,30 @@ def upload(
                 if tmp.tell() + len(chunk) > maximum:
                     raise HTTPException(413, "Recording exceeds the upload limit.")
                 tmp.write(chunk)
-        _, channels = inspect_audio(tmp_name)
-        if mapping != "mixed" and channels != 2:
-            raise HTTPException(422, "Choose mixed audio for a mono recording.")
+
         fd, decoded_name = mkstemp(dir=scratch, suffix=".wav")
         os.close(fd)
-        duration, _ = decode(tmp_name, decoded_name)
-        save_audio(cid, Path(decoded_name).read_bytes())
+        if os.getenv("VERCEL"):
+            from hosted import normalize
+
+            duration = normalize(tmp_name, decoded_name, mapping)
+        else:
+            _, channels = inspect_audio(tmp_name)
+            if mapping != "mixed" and channels != 2:
+                raise HTTPException(422, "Choose mixed audio for a mono recording.")
+            duration, _ = decode(tmp_name, decoded_name)
+        if audio_backend() != "postgres":
+            save_audio(cid, Path(decoded_name).read_bytes())
         with db() as c:
             c.execute(
                 "INSERT INTO calls_v2(id,title,owner,duration,mapping,status) VALUES(?,?,?,?,?,'Queued')",
                 (cid, title.strip() or "Untitled call", rep, duration, mapping),
             )
+            if audio_backend() == "postgres":
+                c.execute(
+                    "INSERT INTO recordings VALUES(?,?)",
+                    (cid, Path(decoded_name).read_bytes()),
+                )
             enqueue(c, cid)
     except Exception as exc:
         if isinstance(exc, Recoverable):
@@ -304,11 +392,15 @@ def upload(
             Path(tmp_name).unlink(missing_ok=True)
         if decoded_name:
             Path(decoded_name).unlink(missing_ok=True)
+    if os.getenv("VERCEL"):
+        from worker import process_one
+
+        tasks.add_task(process_one, cid)
     return {"id": cid}
 
 
 @app.post("/api/calls/{cid}/retry")
-def retry(cid: str, r: Request):
+def retry(tasks: BackgroundTasks, cid: str, r: Request):
     u = actor(r)
     with db() as c:
         begin_write(c)
@@ -318,6 +410,10 @@ def retry(cid: str, r: Request):
             c.execute(
                 "UPDATE calls_v2 SET status='Queued',error=NULL WHERE id=?", (cid,)
             )
+    if os.getenv("VERCEL"):
+        from worker import process_one
+
+        tasks.add_task(process_one, cid)
     return {"id": cid}
 
 
@@ -330,7 +426,7 @@ class Edit(BaseModel):
 
 
 @app.post("/api/calls/{cid}/turns/{tid}")
-def edit(cid: str, tid: str, r: Request, data: Edit):
+def edit(tasks: BackgroundTasks, cid: str, tid: str, r: Request, data: Edit):
     u = actor(r)
     with db() as c:
         begin_write(c)
@@ -375,6 +471,10 @@ def edit(cid: str, tid: str, r: Request, data: Edit):
             (json.dumps(turns), cid),
         )
         enqueue(c, cid)
+    if os.getenv("VERCEL"):
+        from worker import process_one
+
+        tasks.add_task(process_one, cid)
     return {"id": cid}
 
 
@@ -397,13 +497,13 @@ def team(r: Request, start: str = "", end: str = ""):
                     "SELECT report FROM calls_v2 WHERE owner=? AND "
                     "substr(created,1,10) BETWEEN ? AND ?"
                 )
-                team_args = (rep, start or "0000", end or "9999")
+                team_args = (rep, start or "0001-01-01", end or "9999-12-31")
             else:
                 team_sql = (
                     "SELECT report FROM calls_v2 WHERE owner=? AND "
                     "created::date BETWEEN ?::date AND ?::date"
                 )
-                team_args = (rep, start or "0000", end or "9999")
+                team_args = (rep, start or "0001-01-01", end or "9999-12-31")
             rows = c.execute(team_sql, team_args).fetchall()
             reports = [json.loads(x[0]) for x in rows if x[0]]
             scores = [s for a in reports if (s := overall(a)) is not None]
