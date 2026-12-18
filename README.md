@@ -59,10 +59,10 @@ Speaking time merges overlapping intervals for each speaker. Cross-speaker overl
 
 ## Operations
 
-- `DATABASE_URL` defaults to `sqlite:///data/salescoach.db`. `AUDIO_STORAGE_DIR` defaults to `data/audio`. Media is served through authorized range requests. Basic account passwords use salted scrypt. Server-signed session cookies expire after eight hours.
-- Migrations run at startup. `migrations/001.sql` creates the schema, including the persistent jobs table. A single worker holds an OS file lock and requeues interrupted jobs after restart. A retry uses existing saved turns. Use one persistent host and a shared local filesystem.
+- `DATABASE_URL` defaults to `sqlite:///data/salescoach.db` for local development. Set it to a Supabase `postgresql://...` connection string for production. `AUDIO_BACKEND` is `local` (files under `AUDIO_STORAGE_DIR`, default `data/audio`) or `supabase` (private bucket `SUPABASE_BUCKET`, default `salescoach-audio`). Media is served through authorized range requests locally and short-lived signed URLs on Supabase. Basic account passwords use salted scrypt. Server-signed session cookies expire after eight hours.
+- Migrations run at startup against either backend; `store.py` holds the schema and creates it idempotently. The jobs table is persistent. A local worker holds an OS file lock and requeues interrupted jobs after restart. On serverless, `POST /api/jobs/run` processes up to `JOBS_PER_RUN` queued jobs; claim uses `FOR UPDATE SKIP LOCKED` on PostgreSQL so concurrent invocations are safe. A retry uses existing saved turns.
 - The previous starter's SQLite database is left intact. Migrate individual reps using `python import_legacy.py /path/to/starter.sqlite3 "Old rep name" mara`. This explicitly assigns ownership and imports original turn IDs as stable references, scores, and tips. Repeated imports preserve existing rows. The starter did not store audio or cited summaries. Archived rows display their transcript and scored evidence. Keep the original database for the original free-text summary.
-- Deploy on a VM or persistent container host with FFmpeg. Install dependencies, build the frontend, mount the database, audio directory and model cache, and supply the provider settings as server secrets. Run `python -m uvicorn app:app --host 0.0.0.0 --port 8000` and `python worker.py` as separately supervised services with the same working directory. Terminate HTTPS at the reverse proxy, set `COOKIE_SECURE=true` and a random `SESSION_SECRET`, and align request size/time limits. The local default session secret is generated once and stored with the DB. Restrict filesystem access and back up the database and audio together. Choose recording retention and access rules appropriate for the team before collecting customer calls.
+- Deploy on a VM or persistent container host with FFmpeg for local audio and a supervised `worker.py`, or deploy serverless to Vercel with Supabase. For Vercel: create a Supabase project, run the schema in `store.py` once (startup migration does this automatically), create a **private** Storage bucket named `salescoach-audio`, then set `DATABASE_URL`, `AUDIO_BACKEND=supabase`, `SUPABASE_URL`, `SUPABASE_SERVICE_KEY`, `SESSION_SECRET`, `COOKIE_SECURE=true`, `CRON_SECRET` and the provider keys as Vercel environment variables. `vercel.json` builds the frontend and schedules `/api/jobs/run` every minute; protect that endpoint with `CRON_SECRET`. Transcription still requires FFmpeg and a model cache on the processing host — a Vercel function has limited time and ephemeral disk, so for real calls keep `worker.py` on a small persistent machine connected to the same Supabase database and bucket, with `AUDIO_BACKEND=supabase`. The local default session secret is generated once and stored in the DB. Choose recording retention and access rules appropriate for the team before collecting customer calls.
 - Environment options and defaults are in `.env.example`. Assets are bundled locally. The fonts are DM Sans and Instrument Serif, distributed under the accompanying OFL files. The sample script and performance are synthetic. To regenerate, use `python make_demo.py` with an FFmpeg build containing the Flite filter and SLT/RMS voices.
 
 ## Verification and source layout
@@ -71,9 +71,11 @@ Run `python -m pip install pytest numpy` and `python -m pytest -q` at the projec
 
 | File | Responsibility |
 | --- | --- |
-| app.py, store.py | Session and team permissions, call routes, audio delivery, SQLite |
+| app.py, store.py | Session and team permissions, call routes, SQLite/PostgreSQL abstraction |
+| audio.py | Local or Supabase Storage backend for decoded call recordings |
 | home.py | Editable home/guide page served at `/home` from the header wordmark |
-| worker.py, media.py | Persistent jobs, FFmpeg, channel mapping, local Hugging Face transcription |
+| worker.py, media.py | Job queue (local lock or `FOR UPDATE SKIP LOCKED`), FFmpeg, channel mapping, Hugging Face transcription |
+| api/index.py, vercel.json | Vercel serverless entrypoint, build and cron configuration |
 | analysis_engine.py | Provider adapters, evidence validation, score and speaking-time calculations |
 | web/src | React views, audio controls, transcript editing, typography and layout |
 | assets, tests | Audible sample and automated regression checks |

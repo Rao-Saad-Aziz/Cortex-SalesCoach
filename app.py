@@ -1,6 +1,5 @@
 import json
 import os
-import sqlite3
 from pathlib import Path
 from tempfile import mkstemp
 from typing import Literal
@@ -13,9 +12,16 @@ from pydantic import BaseModel, Field
 from starlette.middleware.sessions import SessionMiddleware
 
 from analysis_engine import metrics, overall, RUBRIC, SCALE, Recoverable
+from audio import (
+    DEMO,
+    backend as audio_backend,
+    read as read_audio,
+    save as save_audio,
+    signed_url as audio_signed_url,
+)
 from home import render as home_page
 from media import decode, inspect_audio
-from store import create_user, db, migrate, storage, valid, ROOT
+from store import create_user, database_kind, db, migrate, valid, ROOT
 
 app = FastAPI(title="Cortex SalesCoach")
 app.add_middleware(
@@ -76,6 +82,23 @@ def detail(row):
 
 def sample():
     return json.loads((ROOT / "assets/demo.json").read_text())
+
+
+def enqueue(c, cid):
+    """Insert a queued job if one is not already present."""
+    if database_kind() == "sqlite":
+        c.execute("INSERT OR IGNORE INTO jobs VALUES(?,'queued')", (cid,))
+    else:
+        c.execute(
+            "INSERT INTO jobs(call_id,state) VALUES(?,'queued') "
+            "ON CONFLICT (call_id) DO NOTHING",
+            (cid,),
+        )
+
+
+def begin_write(c):
+    """Take a write lock ('BEGIN IMMEDIATE' on SQLite, plain BEGIN on PG)."""
+    c.execute("BEGIN IMMEDIATE" if database_kind() == "sqlite" else "BEGIN")
 
 
 @app.get("/api/config")
@@ -139,7 +162,17 @@ def register(r: Request, data: Registration):
         team = admin["team"]
     try:
         create_user(name, team, "rep", data.password)
-    except sqlite3.IntegrityError:
+    except Exception as exc:
+        if database_kind() == "sqlite":
+            import sqlite3
+
+            if not isinstance(exc, sqlite3.IntegrityError):
+                raise
+        else:
+            import psycopg
+
+            if not isinstance(exc, psycopg.errors.UniqueViolation):
+                raise
         raise HTTPException(
             409, "This username is taken. Choose another or sign in."
         ) from None
@@ -205,13 +238,20 @@ def get_call(cid: str, r: Request):
 @app.get("/api/calls/{cid}/audio")
 def audio(cid: str, r: Request):
     if cid == "demo":
-        return FileResponse(ROOT / "assets/demo.wav", media_type="audio/wav")
+        return FileResponse(DEMO, media_type="audio/wav")
     with db() as c:
         owned(c, cid, actor(r))
-    path = storage() / (cid + ".wav")
-    if not path.exists():
-        raise HTTPException(404, "Original audio is unavailable.")
-    return FileResponse(path, media_type="audio/wav")
+    if audio_backend() == "supabase":
+        from fastapi.responses import RedirectResponse
+
+        return RedirectResponse(audio_signed_url(cid))
+    from fastapi.responses import Response
+
+    try:
+        data = read_audio(cid)
+    except (FileNotFoundError, OSError):
+        raise HTTPException(404, "Original audio is unavailable.") from None
+    return Response(content=data, media_type="audio/wav")
 
 
 @app.post("/api/calls", status_code=202)
@@ -226,12 +266,16 @@ def upload(
     if rep not in config(r)["reps"]:
         raise HTTPException(403, "Choose a rep in your workspace.")
     cid = uuid4().hex
-    path = storage() / (cid + ".wav")
     tmp_name = None
+    decoded_name = None
     try:
+        from tempfile import gettempdir
+
+        scratch = Path(os.getenv("AUDIO_SCRATCH", gettempdir()))
+        scratch.mkdir(parents=True, exist_ok=True)
         # Close the temp file before FFmpeg reads it: Windows denies shared
         # access to a file still held open by NamedTemporaryFile.
-        fd, tmp_name = mkstemp(dir=storage())
+        fd, tmp_name = mkstemp(dir=scratch)
         with os.fdopen(fd, "wb") as tmp:
             maximum = int(os.getenv("MAX_MB", "60")) * 1_000_000
             while chunk := recording.file.read(1024 * 1024):
@@ -241,21 +285,25 @@ def upload(
         _, channels = inspect_audio(tmp_name)
         if mapping != "mixed" and channels != 2:
             raise HTTPException(422, "Choose mixed audio for a mono recording.")
-        duration, _ = decode(tmp_name, path)
+        fd, decoded_name = mkstemp(dir=scratch, suffix=".wav")
+        os.close(fd)
+        duration, _ = decode(tmp_name, decoded_name)
+        save_audio(cid, Path(decoded_name).read_bytes())
         with db() as c:
             c.execute(
                 "INSERT INTO calls_v2(id,title,owner,duration,mapping,status) VALUES(?,?,?,?,?,'Queued')",
                 (cid, title.strip() or "Untitled call", rep, duration, mapping),
             )
-            c.execute("INSERT INTO jobs VALUES(?,'queued')", (cid,))
+            enqueue(c, cid)
     except Exception as exc:
-        path.unlink(missing_ok=True)
         if isinstance(exc, Recoverable):
             raise HTTPException(422, str(exc)) from exc
         raise
     finally:
         if tmp_name:
             Path(tmp_name).unlink(missing_ok=True)
+        if decoded_name:
+            Path(decoded_name).unlink(missing_ok=True)
     return {"id": cid}
 
 
@@ -263,10 +311,10 @@ def upload(
 def retry(cid: str, r: Request):
     u = actor(r)
     with db() as c:
-        c.execute("BEGIN IMMEDIATE")
+        begin_write(c)
         row = owned(c, cid, u)
         if row["status"] == "Needs attention":
-            c.execute("INSERT OR IGNORE INTO jobs VALUES(?,'queued')", (cid,))
+            enqueue(c, cid)
             c.execute(
                 "UPDATE calls_v2 SET status='Queued',error=NULL WHERE id=?", (cid,)
             )
@@ -285,7 +333,7 @@ class Edit(BaseModel):
 def edit(cid: str, tid: str, r: Request, data: Edit):
     u = actor(r)
     with db() as c:
-        c.execute("BEGIN IMMEDIATE")
+        begin_write(c)
         row = owned(c, cid, u)
         if (
             row["revision"] != data.revision
@@ -326,7 +374,7 @@ def edit(cid: str, tid: str, r: Request, data: Edit):
             "UPDATE calls_v2 SET turns=?,revision=revision+1,report=NULL,error=NULL,status='Queued' WHERE id=?",
             (json.dumps(turns), cid),
         )
-        c.execute("INSERT OR IGNORE INTO jobs VALUES(?,'queued')", (cid,))
+        enqueue(c, cid)
     return {"id": cid}
 
 
@@ -344,10 +392,19 @@ def team(r: Request, start: str = "", end: str = ""):
         ]
         output = []
         for rep in reps:
-            rows = c.execute(
-                "SELECT report FROM calls_v2 WHERE owner=? AND substr(created,1,10) BETWEEN ? AND ?",
-                (rep, start or "0000", end or "9999"),
-            ).fetchall()
+            if database_kind() == "sqlite":
+                team_sql = (
+                    "SELECT report FROM calls_v2 WHERE owner=? AND "
+                    "substr(created,1,10) BETWEEN ? AND ?"
+                )
+                team_args = (rep, start or "0000", end or "9999")
+            else:
+                team_sql = (
+                    "SELECT report FROM calls_v2 WHERE owner=? AND "
+                    "created::date BETWEEN ?::date AND ?::date"
+                )
+                team_args = (rep, start or "0000", end or "9999")
+            rows = c.execute(team_sql, team_args).fetchall()
             reports = [json.loads(x[0]) for x in rows if x[0]]
             scores = [s for a in reports if (s := overall(a)) is not None]
 
@@ -367,6 +424,28 @@ def team(r: Request, start: str = "", end: str = ""):
                 )
             )
         return output
+
+
+@app.post("/api/jobs/run", include_in_schema=False)
+def run_jobs(r: Request):
+    """Process queued jobs on demand (Vercel cron / Background Function).
+
+    Protect with CRON_SECRET when set: send it as a Bearer token or the
+    ``x-vercel-cron`` header value.
+    """
+    secret = os.getenv("CRON_SECRET")
+    if secret:
+        supplied = r.headers.get("authorization", "").removeprefix("Bearer ")
+        if supplied != secret and r.headers.get("x-vercel-cron") != secret:
+            raise HTTPException(401, "Invalid cron secret.")
+    from worker import process_one
+
+    processed = 0
+    while processed < int(os.getenv("JOBS_PER_RUN", "1")):
+        if not process_one():
+            break
+        processed += 1
+    return {"processed": processed}
 
 
 @app.get("/home", response_class=HTMLResponse, include_in_schema=False)
